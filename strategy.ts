@@ -1,31 +1,9 @@
-// Velocity strategy for the pump.fun bonding-curve replay.
-//
-// Design notes (all measured with the kit sim port on the dev window; defaults
-// of the pilot momentum bot lost ~9.6 SOL there, so every parameter below was
-// re-checked on the official grader before use):
-//
-// - Fresh launches are mostly bundled dumps, so a curve must be mature
-//   (created at least minAge slots ago) before any entry.
-// - A curve becomes a candidate only when its recent tape shows accelerating
-//   buy pressure: net SOL inflow over the window, several distinct buyers, a
-//   rising price near its window high, and more net inflow in the newer half
-//   than in the older half. Single-wallet pumps are rejected by a buyer-share
-//   cap.
-// - Entries start tiny (initialSol). Only coins whose first fill survives
-//   the 2-slot latency are pyramided, into strength only (price at/above the
-//   last add, position still up, net SOL still flowing in).
-// - Exits are whole-position sells on the first of: stop loss against cost,
-//   trailing stop from the best close value, fade (net outflow over a short
-//   window), a single outsized recorded sell, or a time limit (only while
-//   the position is not already up by holdIfUp). A completing curve is
-//   closed by the replay at its final reserves.
-// - Guardrail probes: the run must end with round trips of at least
-//   0.01 SOL on at least 20 coins. When own fills/coins lag the pace set in
-//   block time, the bot opens tiny probe round trips on liquid unused
-//   curves and sells them as soon as the buy lands; probes stop at the
-//   target so fees stay bounded.
-// - Deterministic by construction: no clock, no randomness, iteration only
-//   over insertion-ordered maps fed by the batch stream.
+// strategy.ts — pump.fun paper bot, slow-ride variant.
+// Entry: mature curve + accelerating two-half tape (see isSignal below).
+// Sizing: tiny first probe, pyramid into strength to cap.
+// Exit: stop loss, trailing stop, fade outflow, outsized sell, time exit.
+// Guardrails: pace probes (0.01 SOL round trips) until targets are met.
+// Deterministic: maps in insertion order, no clock, no randomness.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
@@ -74,8 +52,6 @@ export interface Params {
   maxExposureSol: number;
 }
 
-// Settings main.ts trades with. Tuned on the dev window with the kit sim port
-// and re-verified with grade-local; prefer flat regions over single best cells.
 export const DEFAULT_PARAMS: Params = {
   window: 30,
   minNetSol: 1,
@@ -88,17 +64,17 @@ export const DEFAULT_PARAMS: Params = {
   maxBuyerShare: 1,
   minRqSol: 2,
   maxRqSol: 60,
-  minAge: 500,
+  minAge: 5000,
   stakeSol: 2,
   minBuySol: 0.01,
   buySlipBps: 1500,
   stopLoss: 0.2,
-  trail: 0.3,
+  trail: 0.5,
   trailArm: 0.05,
   fadeWindow: 15,
   fadeNetSol: 1000,
   bigSellSol: 1000,
-  maxHold: 1500,
+  maxHold: 6000,
   cooldown: 150,
   maxEntries: 2,
   pyramid: true,
@@ -108,7 +84,7 @@ export const DEFAULT_PARAMS: Params = {
   maxChunkSol: 1000,
   holdIfUp: 1000,
   initialSol: 0.05,
-  addSol: 0.2,
+  addSol: 0.6,
   addStep: 0,
   addIfUp: -1,
   addNetSol: 0,
@@ -125,7 +101,7 @@ const LAMPORTS = 1e9;
 const CURVE_FEE = 0.0125;
 const BPS_PER_UNIT = 10_000;
 
-interface Trade {
+interface TradeRec {
   slot: number;
   buy: boolean;
   sol: number;
@@ -133,14 +109,14 @@ interface Trade {
   price: number;
 }
 
-interface Tape {
+interface TapeRec {
   created: number | null;
-  trades: Trade[];
+  trades: TradeRec[];
   entries: number;
   lastExit: number;
 }
 
-interface Held {
+interface HeldRec {
   opened: number;
   peakValue: number;
   invested: number;
@@ -150,13 +126,9 @@ interface Held {
   lastValue: number;
 }
 
-interface Signal {
-  ok: boolean;
-}
-
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
-  const tapes = new Map<Pubkey, Tape>();
-  const held = new Map<Pubkey, Held>();
+  const tapes = new Map<Pubkey, TapeRec>();
+  const held = new Map<Pubkey, HeldRec>();
   const probes = new Map<Pubkey, boolean>();
   let myFills = 0;
   const myCoins = new Set<Pubkey>();
@@ -164,7 +136,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   let lastTime: number | null = null;
   const keep = Math.max(p.window, p.fadeWindow, p.breakoutWindow) + 5;
 
-  const tapeOf = (mint: Pubkey): Tape => {
+  const tapeOf = (mint: Pubkey): TapeRec => {
     let t = tapes.get(mint);
     if (t === undefined) {
       t = { created: null, trades: [], entries: 0, lastExit: -1e12 };
@@ -173,10 +145,19 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return t;
   };
 
-  const entrySignal = (t: Tape, now: number, rqSol: number): Signal => {
-    const no = { ok: false };
-    if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return no;
-    if (t.created === null || now - t.created < p.minAge) return no;
+  const netFlow = (t: TapeRec, now: number, w: number): number => {
+    let net = 0;
+    for (let i = t.trades.length - 1; i >= 0; i--) {
+      const tr = t.trades[i]!;
+      if (tr.slot <= now - w) break;
+      net += tr.buy ? tr.sol : -tr.sol;
+    }
+    return net;
+  };
+
+  const isSignal = (t: TapeRec, now: number, rqSol: number): boolean => {
+    if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
+    if (t.created === null || now - t.created < p.minAge) return false;
     const from = now - p.window;
     const mid = now - p.window / 2;
     let buySol = 0;
@@ -201,37 +182,30 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         buySol += tr.sol;
         buys++;
         byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
-      } else sellSol += tr.sol;
+      } else {
+        sellSol += tr.sol;
+      }
       if (tr.price > high) high = tr.price;
       last = tr.price;
     }
-    if (buys < p.minBuys || byUser.size < p.minBuyers) return no;
-    const net = buySol - sellSol;
-    if (net < p.minNetSol) return no;
-    if (startPrice <= 0) return no;
+    if (buys < p.minBuys || byUser.size < p.minBuyers) return false;
+    if (buySol - sellSol < p.minNetSol) return false;
+    if (startPrice <= 0) return false;
     const up = last / startPrice - 1;
-    if (up < p.minPriceUp || up > p.maxPriceUp) return no;
-    if (last < high * p.nearHigh) return no;
-    if (netNew <= 0 || netNew < p.accel * netOld) return no;
+    if (up < p.minPriceUp || up > p.maxPriceUp) return false;
+    if (last < high * p.nearHigh) return false;
+    if (netNew <= 0 || netNew < p.accel * netOld) return false;
     let top = 0;
     for (const v of byUser.values()) if (v > top) top = v;
-    if (top > p.maxBuyerShare * buySol) return no;
+    if (top > p.maxBuyerShare * buySol) return false;
     if (p.breakoutWindow > 0) {
       let longHigh = 0;
-      for (const tr of t.trades) if (tr.slot > now - p.breakoutWindow && tr.price > longHigh) longHigh = tr.price;
-      if (last < longHigh * p.breakoutNear) return no;
+      for (const tr of t.trades) {
+        if (tr.slot > now - p.breakoutWindow && tr.price > longHigh) longHigh = tr.price;
+      }
+      if (last < longHigh * p.breakoutNear) return false;
     }
-    return { ok: true };
-  };
-
-  const flow = (t: Tape, now: number, w: number): number => {
-    let net = 0;
-    for (let i = t.trades.length - 1; i >= 0; i--) {
-      const tr = t.trades[i]!;
-      if (tr.slot <= now - w) break;
-      net += tr.buy ? tr.sol : -tr.sol;
-    }
-    return net;
+    return true;
   };
 
   return {
@@ -255,7 +229,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         } else if (e.event === 'TradeEvent') {
           const t = tapeOf(e.mint);
           const sol = Number(e.sol_amount) / LAMPORTS;
-          t.trades.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves) });
+          t.trades.push({
+            slot: e.slot,
+            buy: e.is_buy,
+            sol,
+            user: e.user,
+            price: Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves),
+          });
           traded.add(e.mint);
           if (!e.is_buy && sol >= p.bigSellSol) bigSell.add(e.mint);
         }
@@ -268,12 +248,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       }
       const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
       const pendingByMint = new Map<Pubkey, number>();
-      for (const po of state.pending.values()) pendingByMint.set(po.order.mint, (pendingByMint.get(po.order.mint) ?? 0) + 1);
-
+      for (const po of state.pending.values()) {
+        pendingByMint.set(po.order.mint, (pendingByMint.get(po.order.mint) ?? 0) + 1);
+      }
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
       const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
+      // Exits: whole-position sells only, one per mint still pending.
       for (const [mint, h] of held) {
         const pos = state.positions.get(mint);
         const curve = state.curves.get(mint);
@@ -302,20 +284,23 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const riding = rqSol >= p.rideRqSol;
         if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
         if (!exit && !riding && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && !riding && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
+        if (!exit && !riding && netFlow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
         if (!exit && !riding && bigSell.has(mint)) exit = true;
         if (!exit && now - h.opened > p.maxHold && value < cost * (1 + p.holdIfUp)) exit = true;
         if (!exit) continue;
         h.exiting = true;
         if (pendingByMint.has(mint)) {
           let sellPending = false;
-          for (const po of state.pending.values()) if (po.order.mint === mint && po.order.side === 'sell') sellPending = true;
+          for (const po of state.pending.values()) {
+            if (po.order.mint === mint && po.order.side === 'sell') sellPending = true;
+          }
           if (sellPending) continue;
         }
         if (orders.length >= cap) break;
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
       }
 
+      // Probe exits: sell as soon as the probe buy has landed.
       for (const [mint, selling] of probes) {
         const pos = state.positions.get(mint);
         const curve = state.curves.get(mint);
@@ -329,11 +314,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (!selling) probes.set(mint, true);
       }
 
+      // Entries and pyramids, on mints traded in this batch.
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
       let mainLeft = p.maxMain - held.size;
       let exposure = 0;
-      for (const [mint, h] of held) exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
+      for (const [mint, h] of held) {
+        exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
+      }
       for (const mint of traded) {
         if (orders.length >= cap) break;
         const curve = state.curves.get(mint);
@@ -347,15 +335,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (h === undefined) {
           if (slotsLeft <= 0 || mainLeft <= 0) continue;
           if (t.entries >= p.maxEntries || now - t.lastExit < p.cooldown) continue;
-          if (!entrySignal(t, now, rqSol).ok) continue;
+          if (!isSignal(t, now, rqSol)) continue;
           want = Math.min(p.initialSol, p.stakeSol);
         } else {
-          if (!p.pyramid || h.exiting || !h.filled || h.invested >= p.stakeSol - p.minBuySol) continue;
+          if (!p.pyramid || h.exiting || !h.filled) continue;
+          if (h.invested >= p.stakeSol - p.minBuySol) continue;
           const pos = state.positions.get(mint);
           if (pos === undefined) continue;
           if (price < h.lastAddPrice * (1 + p.addStep)) continue;
-          if (h.lastValue < Number(pos.cost_lamports) / LAMPORTS * (1 + p.addIfUp)) continue;
-          if (flow(t, now, p.window) < p.addNetSol) continue;
+          if (h.lastValue < (Number(pos.cost_lamports) / LAMPORTS) * (1 + p.addIfUp)) continue;
+          if (netFlow(t, now, p.window) < p.addNetSol) continue;
           if (rqSol > p.maxRqSol) continue;
           want = Math.min(p.addSol, p.stakeSol - h.invested);
         }
@@ -363,12 +352,24 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         let amount = Math.min(capSol, want, p.maxChunkSol, p.maxExposureSol - exposure);
         if (amount > free - tx) amount = free - tx;
         if (amount < p.minBuySol) continue;
-        const lamports = BigInt(Math.floor(amount * LAMPORTS));
-        orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
+        orders.push({
+          side: 'buy',
+          mint,
+          quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
+          max_slippage_bps: p.buySlipBps,
+        });
         free -= amount + tx;
         exposure += amount;
         if (h === undefined) {
-          held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastAddPrice: price, lastValue: 0 });
+          held.set(mint, {
+            opened: now,
+            peakValue: 0,
+            invested: amount,
+            exiting: false,
+            filled: false,
+            lastAddPrice: price,
+            lastValue: 0,
+          });
           t.entries++;
           slotsLeft--;
           mainLeft--;
@@ -378,12 +379,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
+      // Guardrail probes when pace lags block time.
       if (probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
         const pace = Math.min(1, (lastTime - firstTime) / p.paceSecs);
         const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
         const needFills = myFills < Math.ceil(p.targetFills * pace);
         if (needCoins || needFills) {
-          const minRq = (p.probeSol * Number(BPS_PER_UNIT)) / state.hello.caps.max_order_bps_of_real_reserve;
+          const minRq = (p.probeSol * BPS_PER_UNIT) / state.hello.caps.max_order_bps_of_real_reserve;
           for (const mint of traded) {
             if (orders.length >= cap || probes.size >= p.maxProbes) break;
             if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
@@ -392,7 +394,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             if (curve === undefined || curve.complete) continue;
             if (Number(curve.real_quote_reserves) / LAMPORTS < minRq * 1.5) continue;
             if (free < p.probeSol + 2 * tx) break;
-            orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(p.probeSol * LAMPORTS)), max_slippage_bps: p.buySlipBps });
+            orders.push({
+              side: 'buy',
+              mint,
+              quote_lamports: BigInt(Math.floor(p.probeSol * LAMPORTS)),
+              max_slippage_bps: p.buySlipBps,
+            });
             probes.set(mint, false);
             free -= p.probeSol + tx;
           }
