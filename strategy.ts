@@ -6,6 +6,14 @@
 // Deterministic: maps in insertion order, no clock, no randomness.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
+import {
+  clampBuySol,
+  curvePrice,
+  estimateSellSol,
+  largestBuyerSol,
+  paceFraction,
+  windowNetFlow,
+} from './helpers.ts';
 
 export interface Params {
   window: number;
@@ -145,15 +153,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return t;
   };
 
-  const netFlow = (t: TapeRec, now: number, w: number): number => {
-    let net = 0;
-    for (let i = t.trades.length - 1; i >= 0; i--) {
-      const tr = t.trades[i]!;
-      if (tr.slot <= now - w) break;
-      net += tr.buy ? tr.sol : -tr.sol;
-    }
-    return net;
-  };
+  const netFlow = (t: TapeRec, now: number, w: number): number => windowNetFlow(t.trades, now, w);
 
   const isSignal = (t: TapeRec, now: number, rqSol: number): boolean => {
     if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
@@ -195,9 +195,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     if (up < p.minPriceUp || up > p.maxPriceUp) return false;
     if (last < high * p.nearHigh) return false;
     if (netNew <= 0 || netNew < p.accel * netOld) return false;
-    let top = 0;
-    for (const v of byUser.values()) if (v > top) top = v;
-    if (top > p.maxBuyerShare * buySol) return false;
+    if (largestBuyerSol(byUser) > p.maxBuyerShare * buySol) return false;
     if (p.breakoutWindow > 0) {
       let longHigh = 0;
       for (const tr of t.trades) {
@@ -275,7 +273,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
         const rqSol = (mk ? Number(mk.real_quote_reserves) : Number(curve.real_quote_reserves)) / LAMPORTS;
         const tokens = Number(pos.token_amount);
-        const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
+        const value = estimateSellSol(tokens, vq, vt, CURVE_FEE, tx);
         const cost = Number(pos.cost_lamports) / LAMPORTS;
         if (value > h.peakValue) h.peakValue = value;
         h.lastValue = value;
@@ -329,7 +327,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (pendingByMint.has(mint) || probes.has(mint)) continue;
         const t = tapes.get(mint)!;
         const h = held.get(mint);
-        const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+        const price = curvePrice(Number(curve.virtual_quote_reserves), Number(curve.virtual_token_reserves));
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         let want: number;
         if (h === undefined) {
@@ -349,9 +347,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           want = Math.min(p.addSol, p.stakeSol - h.invested);
         }
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-        let amount = Math.min(capSol, want, p.maxChunkSol, p.maxExposureSol - exposure);
-        if (amount > free - tx) amount = free - tx;
-        if (amount < p.minBuySol) continue;
+        const amount = clampBuySol(want, capSol, p.maxChunkSol, p.maxExposureSol - exposure, free - tx, p.minBuySol);
+        if (amount <= 0) continue;
         orders.push({
           side: 'buy',
           mint,
@@ -381,7 +378,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
       // Guardrail probes when pace lags block time.
       if (probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
-        const pace = Math.min(1, (lastTime - firstTime) / p.paceSecs);
+        const pace = paceFraction(lastTime - firstTime, p.paceSecs);
         const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
         const needFills = myFills < Math.ceil(p.targetFills * pace);
         if (needCoins || needFills) {
